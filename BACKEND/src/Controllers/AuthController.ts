@@ -1,10 +1,31 @@
 import { type Request, type Response } from "express";
 import { supabase } from "../Database/supabaseClient.js";
 import { findFacultyByEmail, findStudentByEmail } from "../Models/UserModel.js";
-import { verifyPassword, hashPassword } from "../Utils/password.js";
+import {
+  verifyPassword,
+  hashPassword,
+  validatePassword,
+} from "../Utils/password.js";
 import { signToken } from "../Utils/jwt.js";
 import { getMajors } from "../Models/MajorsModel.js";
+import { findMajorByName } from "../Models/MajorModel.js";
 import nodemailer from "nodemailer";
+import {
+  startPendingSignup,
+  resendPendingCode,
+  checkPendingCode,
+  cancelPendingSignup,
+  generateCode,
+} from "../Utils/pendingSignups.js";
+
+// --- 0. SHARED HELPERS ---
+
+function toQuEmail(email: string): string {
+  const trimmed = String(email).trim();
+  return trimmed.endsWith("@quinnipiac.edu")
+    ? trimmed
+    : `${trimmed}@quinnipiac.edu`;
+}
 
 // --- 1. LOGIN & LOGOUT ---
 
@@ -21,17 +42,17 @@ export const login = async (req: Request, res: Response) => {
 
   // Check Student table
   const student = await findStudentByEmail(fullEmail);
-  if (student && (await verifyPassword(password, student.Password))) {
+  if (student && (await verifyPassword(password, student.password))) {
     const token = signToken({
-      userId: student.Student_Id,
+      userId: student.student_id,
       userType: "Student",
-      userEmail: student.Student_Qu_Email,
+      userEmail: student.student_qu_email,
     });
 
     try {
-      await supabase.from("AuditLogs").insert({
-        user_id: student.Student_Id,
-        email: student.Student_Qu_Email || fullEmail,
+      await supabase.from("auditlogs").insert({
+        user_id: student.student_id,
+        email: student.student_qu_email || fullEmail,
         user_type: "STUDENT",
         action: "LOGIN",
       });
@@ -44,20 +65,20 @@ export const login = async (req: Request, res: Response) => {
 
   // Check Faculty table
   const faculty = await findFacultyByEmail(fullEmail);
-  if (faculty && (await verifyPassword(password, faculty.Password))) {
+  if (faculty && (await verifyPassword(password, faculty.password))) {
     const userTypeStr =
-      faculty.Type === true ? "Administrator" : "Faculty/Administrator";
+      faculty.type === true ? "Administrator" : "Faculty/Administrator";
     const token = signToken({
-      userId: faculty.Faculty_Id,
+      userId: faculty.faculty_id,
       userType: userTypeStr,
       userEmail: fullEmail,
     });
 
     try {
-      await supabase.from("AuditLogs").insert({
-        user_id: faculty.Faculty_Id,
+      await supabase.from("auditlogs").insert({
+        user_id: faculty.faculty_id,
         email: fullEmail,
-        user_type: faculty.Type === true ? "ADMIN" : "FACULTY",
+        user_type: faculty.type === true ? "ADMIN" : "FACULTY",
         action: "LOGIN",
       });
     } catch (auditError) {
@@ -74,7 +95,7 @@ export const logout = async (req: Request, res: Response) => {
   const { user_id, email, user_type } = req.body;
   if (user_id && email && user_type) {
     try {
-      await supabase.from("AuditLogs").insert({
+      await supabase.from("auditlogs").insert({
         user_id,
         email,
         user_type,
@@ -99,6 +120,18 @@ export const fetchMajors = async (_req: Request, res: Response) => {
   }
 };
 
+// Sign-up mirrors Forgot Password: POST /register checks the details and
+// emails a 6-digit code, and the account is only written to the database
+// once POST /verify-email gets the right code. Until then the sign-up is
+// held in server memory (Utils/pendingSignups.ts), so no unverified account
+// ever exists and no schema change is needed.
+
+async function emailTaken(fullEmail: string): Promise<boolean> {
+  return Boolean(
+    (await findStudentByEmail(fullEmail)) ?? (await findFacultyByEmail(fullEmail)),
+  );
+}
+
 export const register = async (req: Request, res: Response) => {
   const { userType, firstName, lastName, email, major, password } = req.body;
 
@@ -106,97 +139,158 @@ export const register = async (req: Request, res: Response) => {
     return res.status(400).json({ error: "Missing required fields" });
   }
 
-  const fullEmail = `${email}@quinnipiac.edu`;
+  const passwordError = validatePassword(password);
+  if (passwordError) return res.status(400).json({ error: passwordError });
+
+  // Admin self-signup is for dev/testing only and must be switched on
+  // explicitly with ALLOW_ADMIN_SIGNUP=true.
+  const isStudent = userType === "Student";
+  const isAdmin = userType === "Administrator";
+  if (isAdmin && process.env.ALLOW_ADMIN_SIGNUP !== "true") {
+    return res.status(403).json({ error: "Administrator sign-up is disabled" });
+  }
+
+  const fullEmail = toQuEmail(email);
+  if (await emailTaken(fullEmail))
+    return res
+      .status(409)
+      .json({ error: "An account with this email already exists" });
+
   const hashedPassword = await hashPassword(password);
-
-  if (userType === "Student") {
-    const { data: existing } = await supabase
-      .from("Student")
-      .select("Student_Id")
-      .eq("Student_Qu_Email", fullEmail)
-      .single();
-
-    if (existing)
-      return res
-        .status(409)
-        .json({ error: "An account with this email already exists" });
-
-    const { data, error } = await supabase
-      .from("Student")
-      .insert({
-        Student_Qu_Email: fullEmail,
-        Password: hashedPassword,
-        FirstName: firstName,
-        LastName: lastName,
-        Major: major,
-      })
-      .select()
-      .single();
-
-    if (error) return res.status(500).json({ error: error.message });
-
-    const token = signToken({
-      userId: data.Student_Id,
-      userType: "Student",
-      userEmail: data.Student_Qu_Email,
+  let code: string | null;
+  if (isStudent) {
+    const majorRow = major ? await findMajorByName(major) : null;
+    code = startPendingSignup(fullEmail, "student", {
+      student_qu_email: fullEmail,
+      password: hashedPassword,
+      firstname: firstName,
+      lastname: lastName,
+      major: major,
+      major_id: majorRow?.id ?? null,
     });
-    return res
-      .status(201)
-      .json({
-        token,
-        userId: data.Student_Id,
-        userType: "Student",
-        userEmail: data.Student_Qu_Email,
-      });
   } else {
-    const { data: existing } = await supabase
-      .from("Faculty_Admin")
-      .select("Faculty_Id")
-      .eq("Faculty_Qu_Email", fullEmail)
-      .single();
+    code = startPendingSignup(fullEmail, "faculty", {
+      faculty_qu_email: fullEmail,
+      password: hashedPassword,
+      firstname: firstName,
+      lastname: lastName,
+      type: isAdmin,
+    });
+  }
+  if (!code)
+    return res
+      .status(503)
+      .json({ error: "Sign-up is busy right now. Please try again shortly." });
 
-    if (existing)
+  try {
+    await sendVerificationEmail(fullEmail, code);
+  } catch (error) {
+    console.error("Verification Email Error:", error);
+    cancelPendingSignup(fullEmail);
+    return res.status(502).json({
+      error:
+        "We couldn't send your verification email. Please try again in a minute.",
+    });
+  }
+
+  return res.status(201).json({ pendingVerification: true, email: fullEmail });
+};
+
+export const verifyEmail = async (req: Request, res: Response) => {
+  try {
+    const { email, code } = req.body;
+    if (!email || !code)
+      return res.status(400).json({ error: "Email and code are required" });
+
+    const fullEmail = toQuEmail(email);
+    const result = checkPendingCode(fullEmail, code);
+    if (!result.ok) {
+      const errors = {
+        none: "No sign-up is waiting for this email. Please create your account again.",
+        expired: "Code has expired. Please create your account again.",
+        wrong: "Invalid or expired code",
+        locked: "Too many wrong codes. Please create your account again.",
+      };
+      return res.status(400).json({ error: errors[result.reason] });
+    }
+
+    // Someone may have finished signing up with this email meanwhile
+    if (await emailTaken(fullEmail))
       return res
         .status(409)
         .json({ error: "An account with this email already exists" });
 
+    const { kind, row } = result.signup;
+    if (kind === "student") {
+      const { data, error } = await supabase
+        .from("student")
+        .insert(row)
+        .select()
+        .single();
+      if (error) return res.status(500).json({ error: error.message });
+      const token = signToken({
+        userId: data.student_id,
+        userType: "Student",
+        userEmail: data.student_qu_email,
+      });
+      return res.status(201).json({
+        token,
+        userId: data.student_id,
+        userType: "Student",
+        userEmail: data.student_qu_email,
+      });
+    }
+
     const { data, error } = await supabase
-      .from("Faculty_Admin")
-      .insert({
-        Faculty_Qu_Email: fullEmail,
-        Password: hashedPassword,
-        FirstName: firstName,
-        LastName: lastName,
-        Type: false,
-      })
+      .from("faculty_admin")
+      .insert(row)
       .select()
       .single();
-
     if (error) return res.status(500).json({ error: error.message });
-
+    const sessionType =
+      data.type === true ? "Administrator" : "Faculty/Administrator";
     const token = signToken({
-      userId: data.Faculty_Id,
-      userType: "Faculty/Administrator",
-      userEmail: data.Faculty_Qu_Email,
+      userId: data.faculty_id,
+      userType: sessionType,
+      userEmail: data.faculty_qu_email,
     });
-    return res
-      .status(201)
-      .json({
-        token,
-        userId: data.Faculty_Id,
-        userType: "Faculty/Administrator",
-        userEmail: data.Faculty_Qu_Email,
-      });
+    return res.status(201).json({
+      token,
+      userId: data.faculty_id,
+      userType: sessionType,
+      userEmail: data.faculty_qu_email,
+    });
+  } catch (error) {
+    console.error("Verify Email Error:", error);
+    res.status(500).json({ error: "Failed to verify email" });
   }
 };
 
-// --- 3. PASSWORD RESET ---
+export const resendVerification = async (req: Request, res: Response) => {
+  const generic = {
+    message: "If a sign-up is waiting for that email, a new code was sent.",
+  };
+  try {
+    const { email } = req.body;
+    if (!email) return res.status(400).json({ error: "Email is required" });
 
-function generateCode(): string {
-  return Math.floor(100000 + Math.random() * 900000).toString();
-}
+    const fullEmail = toQuEmail(email);
+    const code = resendPendingCode(fullEmail);
+    if (code) await sendVerificationEmail(fullEmail, code);
+    res.json(generic);
+  } catch (error) {
+    console.error("Resend Verification Error:", error);
+    res.status(500).json({ error: "Failed to send a new code" });
+  }
+};
 
-async function sendResetEmail(toEmail: string, code: string): Promise<void> {
+// --- 3. EMAILED CODES (password reset + email verification) ---
+
+async function sendCodeEmail(
+  toEmail: string,
+  code: string,
+  { subject, heading, intro, ignore }: Record<string, string>,
+): Promise<void> {
   const transporter = nodemailer.createTransport({
     host: "smtp.gmail.com",
     port: 587,
@@ -206,22 +300,43 @@ async function sendResetEmail(toEmail: string, code: string): Promise<void> {
       pass: process.env.GMAIL_APP_PASSWORD,
     },
     tls: {
-      rejectUnauthorized: false
-    }
+      rejectUnauthorized: false,
+    },
   });
 
   await transporter.sendMail({
-    from: `"QU App" <${process.env.GMAIL_USER}>`,
+    from: `"QU Career Services" <${process.env.GMAIL_USER}>`,
     to: toEmail,
-    subject: "Your Password Reset Code",
+    subject,
     html: `
       <div style="font-family: sans-serif; max-width: 400px; margin: 0 auto;">
-        <h2>Password Reset</h2>
-        <p>Use the code below to reset your Quinnipiac account password. It expires in <strong>15 minutes</strong>.</p>
+        <h2>${heading}</h2>
+        <p>${intro} It expires in <strong>15 minutes</strong>.</p>
         <div style="font-size: 2rem; font-weight: bold; letter-spacing: 5px; text-align: center; margin: 20px 0;">${code}</div>
-        <p>If you didn't request this, you can ignore this email.</p>
+        <p>${ignore}</p>
       </div>
     `,
+  });
+}
+
+function sendResetEmail(toEmail: string, code: string): Promise<void> {
+  return sendCodeEmail(toEmail, code, {
+    subject: "Your Password Reset Code",
+    heading: "Password Reset",
+    intro:
+      "Use the code below to reset your Quinnipiac account password.",
+    ignore: "If you didn't request this, you can ignore this email.",
+  });
+}
+
+function sendVerificationEmail(toEmail: string, code: string): Promise<void> {
+  return sendCodeEmail(toEmail, code, {
+    subject: "Verify Your Email",
+    heading: "Verify Your Email",
+    intro:
+      "Use the code below to finish creating your QU Career Services account.",
+    ignore:
+      "If you didn't try to create an account, you can ignore this email.",
   });
 }
 
@@ -247,14 +362,14 @@ export const forgotPassword = async (req: Request, res: Response) => {
 
     if (student) {
       await supabase
-        .from("Student")
+        .from("student")
         .update({ reset_code: code, reset_code_expiry: expiry })
-        .eq("Student_Id", student.Student_Id);
+        .eq("student_id", student.student_id);
     } else {
       await supabase
-        .from("Faculty_Admin")
+        .from("faculty_admin")
         .update({ reset_code: code, reset_code_expiry: expiry })
-        .eq("Faculty_Id", faculty!.Faculty_Id);
+        .eq("faculty_id", faculty!.faculty_id);
     }
 
     await sendResetEmail(fullEmail, code);
@@ -304,6 +419,9 @@ export const resetPassword = async (req: Request, res: Response) => {
     if (!email || !code || !newPassword)
       return res.status(400).json({ error: "All fields are required" });
 
+    const passwordError = validatePassword(newPassword);
+    if (passwordError) return res.status(400).json({ error: passwordError });
+
     const fullEmail = email.endsWith("@quinnipiac.edu")
       ? email
       : `${email}@quinnipiac.edu`;
@@ -325,26 +443,26 @@ export const resetPassword = async (req: Request, res: Response) => {
 
     if (student) {
       await supabase
-        .from("Student")
-        .update({ Password: hashed, reset_code: null, reset_code_expiry: null })
-        .eq("Student_Id", student.Student_Id);
+        .from("student")
+        .update({ password: hashed, reset_code: null, reset_code_expiry: null })
+        .eq("student_id", student.student_id);
       const token = signToken({
-        userId: student.Student_Id,
+        userId: student.student_id,
         userType: "Student",
-        userEmail: student.Student_Qu_Email,
+        userEmail: student.student_qu_email,
       });
       return res.json({ token, userType: "Student" });
     } else {
       await supabase
-        .from("Faculty_Admin")
-        .update({ Password: hashed, reset_code: null, reset_code_expiry: null })
-        .eq("Faculty_Id", faculty!.Faculty_Id);
+        .from("faculty_admin")
+        .update({ password: hashed, reset_code: null, reset_code_expiry: null })
+        .eq("faculty_id", faculty!.faculty_id);
       const userTypeStr =
-        faculty!.Type === true ? "Administrator" : "Faculty/Administrator";
+        faculty!.type === true ? "Administrator" : "Faculty/Administrator";
       const token = signToken({
-        userId: faculty!.Faculty_Id,
+        userId: faculty!.faculty_id,
         userType: userTypeStr,
-        userEmail: faculty!.Faculty_Qu_Email,
+        userEmail: faculty!.faculty_qu_email,
       });
       return res.json({ token, userType: userTypeStr });
     }
@@ -361,30 +479,32 @@ export const getProfile = async (req: Request, res: Response) => {
 
     if (userType === "Student") {
       const { data, error } = await supabase
-        .from("Student")
-        .select("FirstName, LastName, Student_Qu_Email, Major")
-        .eq("Student_Id", userId)
+        .from("student")
+        .select("firstname, lastname, student_qu_email, major, major_id, career_goal")
+        .eq("student_id", userId)
         .single();
       if (error || !data)
         return res.status(404).json({ error: "Student account not found" });
       return res.json({
-        firstName: data.FirstName,
-        lastName: data.LastName,
-        email: data.Student_Qu_Email,
-        major: data.Major,
+        firstName: data.firstname,
+        lastName: data.lastname,
+        email: data.student_qu_email,
+        major: data.major,
+        majorId: data.major_id,
+        careerGoal: data.career_goal ?? null,
       });
     } else {
       const { data, error } = await supabase
-        .from("Faculty_Admin")
-        .select("FirstName, LastName, Faculty_Qu_Email")
-        .eq("Faculty_Id", userId)
+        .from("faculty_admin")
+        .select("firstname, lastname, faculty_qu_email")
+        .eq("faculty_id", userId)
         .single();
       if (error || !data)
         return res.status(404).json({ error: "Faculty account not found" });
       return res.json({
-        firstName: data.FirstName,
-        lastName: data.LastName,
-        email: data.Faculty_Qu_Email,
+        firstName: data.firstname,
+        lastName: data.lastname,
+        email: data.faculty_qu_email,
       });
     }
   } catch (e: unknown) {
@@ -402,30 +522,33 @@ export const updateProfile = async (req: Request, res: Response) => {
         .status(400)
         .json({ error: "First and last name are required" });
     }
-    if (password && password.length < 6) {
-      return res
-        .status(400)
-        .json({ error: "Password must be at least 6 characters" });
+    if (password) {
+      const passwordError = validatePassword(password);
+      if (passwordError) return res.status(400).json({ error: passwordError });
     }
 
     const updatePayload: Record<string, any> = {
-      FirstName: firstName.trim(),
-      LastName: lastName.trim(),
+      firstname: firstName.trim(),
+      lastname: lastName.trim(),
     };
-    if (password) updatePayload.Password = await hashPassword(password);
+    if (password) updatePayload.password = await hashPassword(password);
 
     if (userType === "Student") {
-      if (major !== undefined) updatePayload.Major = major.trim();
+      if (major !== undefined) {
+        updatePayload.major = major.trim();
+        updatePayload.major_id =
+          (await findMajorByName(major.trim()))?.id ?? null;
+      }
       const { error } = await supabase
-        .from("Student")
+        .from("student")
         .update(updatePayload)
-        .eq("Student_Id", userId);
+        .eq("student_id", userId);
       if (error) throw error;
     } else {
       const { error } = await supabase
-        .from("Faculty_Admin")
+        .from("faculty_admin")
         .update(updatePayload)
-        .eq("Faculty_Id", userId);
+        .eq("faculty_id", userId);
       if (error) throw error;
     }
 
